@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# brightness-status — emits the waybar custom/brightness JSON.
+# Reads monitors.conf, picks the first controllable output, queries its level.
+
+set -uo pipefail
+
+CONFIG_FILE="${HBT_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/hypr-brightness-tui/monitors.conf}"
+ICON="󰃟"
+
+primary=""
+if [[ -f "$CONFIG_FILE" ]]; then
+  while IFS='|' read -r out _label mode _extra; do
+    [[ -z "$out" || "$out" =~ ^[[:space:]]*# ]] && continue
+    [[ "$mode" == "info" ]] && continue
+    primary=$out
+    break
+  done < "$CONFIG_FILE"
+fi
+
+if [[ -z "$primary" ]]; then
+  printf '{"text":"%s","tooltip":"Brillo: no hay monitor controlable\\nClick para panel"}\n' "$ICON"
+  exit 0
+fi
+
+pct=$(brightness-monitor get "$primary" 2>/dev/null)
+[[ "$pct" =~ ^[0-9]+$ ]] || pct="?"
+
+printf '{"text":"%s","tooltip":"Brillo (%s): %s%%\\nClick para panel"}\n' "$ICON" "$primary" "$pct"

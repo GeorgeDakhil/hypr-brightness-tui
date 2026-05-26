@@ -1,0 +1,355 @@
+#!/usr/bin/env bash
+# brightness-tui — wiremix-style TUI for per-monitor brightness control.
+#
+# Launched from the waybar module via:
+#   omarchy-launch-or-focus-tui brightness-tui
+#
+# Language: English by default. Set HBT_LANG=es for Spanish, or HBT_LANG=auto
+# to follow the system $LANG. Press '?' inside the TUI for help.
+
+set -uo pipefail
+
+CONFIG_FILE="${HBT_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/hypr-brightness-tui/monitors.conf}"
+BAR_WIDTH=30
+
+# --- i18n ---------------------------------------------------------------------
+# Pick language. `HBT_LANG=auto` (or unset → en) → en, except follow system $LANG
+# if explicitly asked. Default is English so the project is friendly to non-Spanish users.
+HBT_LANG="${HBT_LANG:-en}"
+if [[ "$HBT_LANG" == "auto" ]]; then
+  case "${LANG:-}" in es*|es_*) HBT_LANG=es ;; *) HBT_LANG=en ;; esac
+fi
+
+declare -A T_EN T_ES
+
+T_EN[title]="Monitor Brightness"
+T_ES[title]="Brillo de Monitores"
+
+T_EN[no_software_control]="no software control"
+T_ES[no_software_control]="sin control por software"
+
+T_EN[error_i2c]="error (in i2c group?)"
+T_ES[error_i2c]="error (¿grupo i2c?)"
+
+T_EN[hint]="↑↓ monitor  ←→ adjust 5%  shift+←→ 1%  1-9 jump  ? help  q quit"
+T_ES[hint]="↑↓ monitor  ←→ ajustar 5%  shift+←→ 1%  1-9 saltar  ? ayuda  q salir"
+
+T_EN[help_title]="Help — brightness-tui"
+T_ES[help_title]="Ayuda — brightness-tui"
+
+T_EN[help_keys]="Keys"
+T_ES[help_keys]="Teclas"
+
+T_EN[help_key_up_down]="↑ / ↓        select monitor"
+T_ES[help_key_up_down]="↑ / ↓        seleccionar monitor"
+
+T_EN[help_key_left_right]="← / →        decrease / increase 5%"
+T_ES[help_key_left_right]="← / →        bajar / subir 5%"
+
+T_EN[help_key_shift_lr]="shift + ← →  decrease / increase 1% (fine)"
+T_ES[help_key_shift_lr]="shift + ← →  bajar / subir 1% (preciso)"
+
+T_EN[help_key_digits]="1 - 9        jump to 10% .. 90%, 0 jumps to 100%"
+T_ES[help_key_digits]="1 - 9        saltar a 10% .. 90%, 0 = 100%"
+
+T_EN[help_key_quit]="q / esc      close"
+T_ES[help_key_quit]="q / esc      cerrar"
+
+T_EN[help_modes]="Monitor modes"
+T_ES[help_modes]="Modos de monitor"
+
+T_EN[help_mode_backlight]="backlight  brightnessctl on /sys/class/backlight (laptops)"
+T_ES[help_mode_backlight]="backlight  brightnessctl en /sys/class/backlight (laptops)"
+
+T_EN[help_mode_ddc]="ddc        ddcutil over i2c (external monitors with DDC/CI)"
+T_ES[help_mode_ddc]="ddc        ddcutil sobre i2c (monitores externos con DDC/CI)"
+
+T_EN[help_mode_hdr]="hdr        hyprctl sdrbrightness (only when cm=hdr is active)"
+T_ES[help_mode_hdr]="hdr        hyprctl sdrbrightness (solo cuando cm=hdr está activo)"
+
+T_EN[help_mode_gamma]="gamma      wl-gammarelay-rs over D-Bus (per-output SDR dim)"
+T_ES[help_mode_gamma]="gamma      wl-gammarelay-rs por D-Bus (atenuación SDR por output)"
+
+T_EN[help_mode_info]="info       no software control — use the monitor's physical buttons"
+T_ES[help_mode_info]="info       sin control por software — usa los botones físicos"
+
+T_EN[help_unlock]="To enable a monitor stuck on 'info'"
+T_ES[help_unlock]="Para habilitar un monitor en modo 'info'"
+
+T_EN[help_unlock_a]="A) Install wl-gammarelay-rs (CTM dim per output, no HDR):"
+T_ES[help_unlock_a]="A) Instala wl-gammarelay-rs (atenuación CTM por output, sin HDR):"
+
+T_EN[help_unlock_a_cmd]="     omarchy pkg aur add wl-gammarelay-rs"
+T_ES[help_unlock_a_cmd]="     omarchy pkg aur add wl-gammarelay-rs"
+
+T_EN[help_unlock_a_note]="   Then autostart it via ~/.config/hypr/autostart.lua and re-run install.sh."
+T_ES[help_unlock_a_note]="   Luego autostart en ~/.config/hypr/autostart.lua y re-ejecuta install.sh."
+
+T_EN[help_unlock_b]="B) Enable HDR for that monitor in ~/.config/hypr/monitors.lua:"
+T_ES[help_unlock_b]="B) Activa HDR para ese monitor en ~/.config/hypr/monitors.lua:"
+
+T_EN[help_unlock_b_cmd]="     hl.monitor({ output = \"<NAME>\", ..., cm = \"hdr\" })"
+T_ES[help_unlock_b_cmd]="     hl.monitor({ output = \"<NAME>\", ..., cm = \"hdr\" })"
+
+T_EN[help_unlock_b_note]="   Then re-run install.sh — it switches to mode 'hdr'."
+T_ES[help_unlock_b_note]="   Luego re-ejecuta install.sh — cambia a modo 'hdr'."
+
+T_EN[help_ddc]="If a 'ddc' monitor shows 'error (in i2c group?)' add yourself to i2c:"
+T_ES[help_ddc]="Si un monitor 'ddc' muestra 'error (¿grupo i2c?)' añádete al grupo i2c:"
+
+T_EN[help_ddc_cmd]="     sudo usermod -aG i2c \$USER  (then log out and back in)"
+T_ES[help_ddc_cmd]="     sudo usermod -aG i2c \$USER  (después cierra sesión y vuelve a entrar)"
+
+T_EN[help_dismiss]="press any key to close help"
+T_ES[help_dismiss]="pulsa cualquier tecla para cerrar la ayuda"
+
+T_EN[no_monitors]="brightness-tui: no monitors configured in"
+T_ES[no_monitors]="brightness-tui: no hay monitores configurados en"
+
+T_EN[missing_config]="brightness-tui: missing"
+T_ES[missing_config]="brightness-tui: falta el archivo"
+
+# Look up a translation; falls back to English then to the raw key.
+t() {
+  local key=$1 tbl="T_${HBT_LANG^^}"
+  local -n ref=$tbl 2>/dev/null
+  local v="${ref[$key]:-}"
+  [[ -z "$v" ]] && v="${T_EN[$key]:-$key}"
+  printf '%s' "$v"
+}
+
+# --- early exits --------------------------------------------------------------
+if [[ ! -f "$CONFIG_FILE" ]]; then
+  echo "$(t missing_config) $CONFIG_FILE" >&2
+  echo "" >&2
+  echo "Run install.sh from hypr-brightness-tui, or copy the example:" >&2
+  echo "  cp config/monitors.conf.example \"$CONFIG_FILE\"" >&2
+  exit 1
+fi
+
+MONITORS=()
+while IFS= read -r line; do
+  [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+  MONITORS+=("$line")
+done < "$CONFIG_FILE"
+
+if (( ${#MONITORS[@]} == 0 )); then
+  echo "$(t no_monitors) $CONFIG_FILE" >&2
+  exit 1
+fi
+
+# --- state --------------------------------------------------------------------
+selected=0
+running=1
+view=main   # main | help
+
+declare -a PCT_CACHE
+
+mon_field() { echo "${MONITORS[$1]}" | cut -d'|' -f"$2"; }
+
+read_initial() {
+  local i out mode pct
+  for i in "${!MONITORS[@]}"; do
+    out=$(mon_field "$i" 1)
+    mode=$(mon_field "$i" 3)
+    if [[ "$mode" == "info" ]]; then
+      PCT_CACHE[i]="—"
+    else
+      pct=$(brightness-monitor get "$out" 2>/dev/null)
+      [[ "$pct" =~ ^[0-9]+$ ]] || pct="?"
+      PCT_CACHE[i]="$pct"
+    fi
+  done
+}
+
+apply_change() {
+  local idx=$1 delta=$2 abs=${3:-}
+  local out mode cur new
+  out=$(mon_field "$idx" 1)
+  mode=$(mon_field "$idx" 3)
+  [[ "$mode" == "info" ]] && return
+
+  cur="${PCT_CACHE[idx]}"
+  [[ "$cur" =~ ^[0-9]+$ ]] || cur=50
+
+  if [[ -n "$abs" ]]; then
+    new=$abs
+  else
+    new=$(( cur + delta ))
+  fi
+  (( new < 1 ))   && new=1
+  (( new > 100 )) && new=100
+
+  if brightness-monitor set "$out" "$new" 2>/dev/null; then
+    PCT_CACHE[idx]="$new"
+  else
+    PCT_CACHE[idx]="!"
+  fi
+}
+
+bar_string() {
+  local pct=$1 width=$BAR_WIDTH filled bar="" i
+  if [[ ! "$pct" =~ ^[0-9]+$ ]]; then
+    for ((i=0; i<width; i++)); do bar+="·"; done
+    printf '%s' "$bar"
+    return
+  fi
+  filled=$(( pct * width / 100 ))
+  for ((i=0; i<filled; i++));     do bar+="█"; done
+  for ((i=filled; i<width; i++)); do bar+="░"; done
+  printf '%s' "$bar"
+}
+
+# --- drawing ------------------------------------------------------------------
+COLOR_RESET=$'\e[0m'
+COLOR_BOLD=$'\e[1m'
+COLOR_DIM=$'\e[2m'
+COLOR_CYAN=$'\e[36m'
+COLOR_YELLOW=$'\e[33m'
+COLOR_GRAY=$'\e[90m'
+COLOR_RED=$'\e[31m'
+COLOR_GREEN=$'\e[32m'
+CLS_EOL=$'\e[K'
+CURSOR_HOME=$'\e[H'
+
+draw_main() {
+  local out_str="${CURSOR_HOME}"
+  out_str+="  ${COLOR_BOLD}$(t title)${COLOR_RESET}${CLS_EOL}"$'\n'
+  out_str+="  ${COLOR_DIM}────────────────────────────────────────${COLOR_RESET}${CLS_EOL}"$'\n'
+  out_str+="${CLS_EOL}"$'\n'
+
+  local i out label mode pct prefix color status
+  for i in "${!MONITORS[@]}"; do
+    out=$(mon_field "$i" 1)
+    label=$(mon_field "$i" 2)
+    mode=$(mon_field "$i" 3)
+    pct="${PCT_CACHE[i]}"
+
+    if (( i == selected )); then
+      prefix="${COLOR_CYAN}▶${COLOR_RESET} "
+      color="${COLOR_BOLD}"
+    else
+      prefix="  "
+      color=""
+    fi
+
+    [[ "$mode" == "info" ]] && color="${COLOR_GRAY}"
+
+    out_str+="${prefix}${color}${label}${COLOR_RESET}  ${COLOR_DIM}(${out})${COLOR_RESET}${CLS_EOL}"$'\n'
+
+    case "$pct" in
+      "—") status="${COLOR_GRAY}$(t no_software_control)${COLOR_RESET}" ;;
+      "!") status="${COLOR_RED}$(t error_i2c)${COLOR_RESET}"            ;;
+      "?") status="${COLOR_GRAY}—${COLOR_RESET}"                         ;;
+      *)   status="${COLOR_YELLOW}${pct}%${COLOR_RESET}"                 ;;
+    esac
+    out_str+="    ${color}$(bar_string "$pct")${COLOR_RESET}  ${status}${CLS_EOL}"$'\n'
+    out_str+="${CLS_EOL}"$'\n'
+  done
+
+  out_str+="  ${COLOR_DIM}$(t hint)${COLOR_RESET}${CLS_EOL}"
+
+  printf '%s' "$out_str"
+}
+
+draw_help() {
+  local out_str="${CURSOR_HOME}"
+  out_str+="  ${COLOR_BOLD}$(t help_title)${COLOR_RESET}${CLS_EOL}"$'\n'
+  out_str+="  ${COLOR_DIM}────────────────────────────────────────${COLOR_RESET}${CLS_EOL}"$'\n'
+  out_str+="${CLS_EOL}"$'\n'
+
+  out_str+="  ${COLOR_BOLD}$(t help_keys)${COLOR_RESET}${CLS_EOL}"$'\n'
+  out_str+="    $(t help_key_up_down)${CLS_EOL}"$'\n'
+  out_str+="    $(t help_key_left_right)${CLS_EOL}"$'\n'
+  out_str+="    $(t help_key_shift_lr)${CLS_EOL}"$'\n'
+  out_str+="    $(t help_key_digits)${CLS_EOL}"$'\n'
+  out_str+="    $(t help_key_quit)${CLS_EOL}"$'\n'
+  out_str+="${CLS_EOL}"$'\n'
+
+  out_str+="  ${COLOR_BOLD}$(t help_modes)${COLOR_RESET}${CLS_EOL}"$'\n'
+  out_str+="    ${COLOR_CYAN}$(t help_mode_backlight)${COLOR_RESET}${CLS_EOL}"$'\n'
+  out_str+="    ${COLOR_CYAN}$(t help_mode_ddc)${COLOR_RESET}${CLS_EOL}"$'\n'
+  out_str+="    ${COLOR_CYAN}$(t help_mode_hdr)${COLOR_RESET}${CLS_EOL}"$'\n'
+  out_str+="    ${COLOR_CYAN}$(t help_mode_gamma)${COLOR_RESET}${CLS_EOL}"$'\n'
+  out_str+="    ${COLOR_GRAY}$(t help_mode_info)${COLOR_RESET}${CLS_EOL}"$'\n'
+  out_str+="${CLS_EOL}"$'\n'
+
+  out_str+="  ${COLOR_BOLD}$(t help_unlock)${COLOR_RESET}${CLS_EOL}"$'\n'
+  out_str+="    $(t help_unlock_a)${CLS_EOL}"$'\n'
+  out_str+="    ${COLOR_CYAN}$(t help_unlock_a_cmd)${COLOR_RESET}${CLS_EOL}"$'\n'
+  out_str+="    $(t help_unlock_a_note)${CLS_EOL}"$'\n'
+  out_str+="${CLS_EOL}"$'\n'
+  out_str+="    $(t help_unlock_b)${CLS_EOL}"$'\n'
+  out_str+="    ${COLOR_CYAN}$(t help_unlock_b_cmd)${COLOR_RESET}${CLS_EOL}"$'\n'
+  out_str+="    $(t help_unlock_b_note)${CLS_EOL}"$'\n'
+  out_str+="${CLS_EOL}"$'\n'
+
+  out_str+="  ${COLOR_BOLD}$(t help_ddc)${COLOR_RESET}${CLS_EOL}"$'\n'
+  out_str+="    ${COLOR_CYAN}$(t help_ddc_cmd)${COLOR_RESET}${CLS_EOL}"$'\n'
+  out_str+="${CLS_EOL}"$'\n'
+
+  out_str+="  ${COLOR_DIM}$(t help_dismiss)${COLOR_RESET}${CLS_EOL}"
+
+  printf '%s' "$out_str"
+}
+
+draw() {
+  # Clear screen before switching views so leftover lines from longer view don't bleed.
+  printf '\e[2J'
+  case "$view" in
+    main) draw_main ;;
+    help) draw_help ;;
+  esac
+}
+
+cleanup() {
+  printf '\e[?25h\e[?1049l'
+  exit 0
+}
+trap cleanup EXIT INT TERM
+
+# Alternate screen + hide cursor.
+printf '\e[?1049h\e[H\e[2J\e[?25l'
+
+read_initial
+
+while (( running )); do
+  draw
+  IFS= read -rsn1 key
+  if [[ "$view" == "help" ]]; then
+    # Any key returns to main view.
+    if [[ "$key" == $'\e' ]]; then
+      IFS= read -rsn1 -t 0.05 _ || true
+      IFS= read -rsn1 -t 0.05 _ || true
+    fi
+    view=main
+    continue
+  fi
+  case "$key" in
+    q|Q) running=0 ;;
+    "?") view=help ;;
+    $'\e')
+      IFS= read -rsn1 -t 0.05 k2 || k2=""
+      IFS= read -rsn1 -t 0.05 k3 || k3=""
+      if [[ "$k2" == "[" ]]; then
+        case "$k3" in
+          A) (( selected > 0 )) && (( selected-- )) ;;
+          B) (( selected < ${#MONITORS[@]} - 1 )) && (( selected++ )) ;;
+          C) apply_change "$selected"  5 ;;
+          D) apply_change "$selected" -5 ;;
+          1)
+            IFS= read -rsn3 -t 0.05 rest || rest=""
+            case "$rest" in
+              *C) apply_change "$selected"  1 ;;
+              *D) apply_change "$selected" -1 ;;
+            esac
+            ;;
+        esac
+      else
+        running=0
+      fi
+      ;;
+    [1-9]) apply_change "$selected" 0 "$((key * 10))" ;;
+    0)     apply_change "$selected" 0 100 ;;
+  esac
+done

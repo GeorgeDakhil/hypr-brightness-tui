@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# brightness-monitor — helper for hypr-brightness-tui.
+#
+# Reads ~/.config/hypr-brightness-tui/monitors.conf and exposes:
+#   get  <output>
+#   set  <output> <0-100>
+#   up   <output> [step]
+#   down <output> [step]
+#
+# Modes per monitor (resolved by install.sh):
+#   backlight  brightnessctl on /sys/class/backlight/<device>
+#   ddc        ddcutil over a given i2c bus
+#   hdr        hyprctl sdrbrightness — only when colorManagementPreset is hdr/hdredid
+#   gamma      wl-gammarelay-rs over D-Bus (per-output)
+#   info       no software control; the TUI displays it as read-only
+
+set -uo pipefail
+
+CONFIG_FILE="${HBT_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/hypr-brightness-tui/monitors.conf}"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/hypr-brightness-tui"
+mkdir -p "$CACHE_DIR"
+
+if [[ ! -f "$CONFIG_FILE" ]]; then
+  echo "brightness-monitor: missing $CONFIG_FILE — run install.sh first." >&2
+  exit 1
+fi
+
+lookup_monitor() {
+  local target=$1
+  while IFS='|' read -r out _label mode extra; do
+    [[ -z "$out" || "$out" =~ ^[[:space:]]*# ]] && continue
+    if [[ "$out" == "$target" ]]; then
+      MODE=$mode
+      EXTRA=${extra:-}
+      return 0
+    fi
+  done < "$CONFIG_FILE"
+  return 1
+}
+
+clamp() { local v=$1; (( v < 1 )) && v=1; (( v > 100 )) && v=100; echo "$v"; }
+
+default_backlight() {
+  local d
+  for d in /sys/class/backlight/amdgpu_bl* /sys/class/backlight/intel_backlight /sys/class/backlight/acpi_video*; do
+    [[ -e "$d" ]] && { basename "$d"; return; }
+  done
+  ls -1 /sys/class/backlight 2>/dev/null | head -n1
+}
+
+detect_ddc_bus() {
+  local target=$1 cache_key="$CACHE_DIR/.bus-$target"
+  if [[ -f "$cache_key" ]]; then
+    cat "$cache_key"
+    return
+  fi
+  local bus
+  bus=$(ddcutil detect --terse 2>/dev/null \
+        | awk -v t="$target" '
+            /^Display [0-9]+/                   { in_disp=1; bus=""; conn=""; next }
+            in_disp && /I2C bus:/               { sub(".*i2c-", "", $NF); bus=$NF }
+            in_disp && /DRM_connector:/         { conn=$NF }
+            in_disp && conn ~ ("card[0-9]+-" t) { print bus; exit }
+          ')
+  [[ -n "$bus" ]] && echo "$bus" > "$cache_key"
+  echo "$bus"
+}
+
+# Read fresh monitor params from hyprctl — used to rebuild the monitor=
+# keyword for HDR-mode sdrbrightness changes without dropping other settings.
+hyprctl_params_for() {
+  hyprctl monitors -j | python3 -c "
+import json, sys
+target = '$1'
+for m in json.load(sys.stdin):
+    if m['name'] == target:
+        print('{w}x{h}@{r:.5f}'.format(w=m['width'], h=m['height'], r=m['refreshRate']))
+        print('{x}x{y}'.format(x=m['x'], y=m['y']))
+        print('{s:.6f}'.format(s=m['scale']))
+        print(m.get('transform', 0))
+        print(m.get('colorManagementPreset') or 'auto')
+        break
+"
+}
+
+current() {
+  local out=$1
+  lookup_monitor "$out" || { echo "?"; return 1; }
+
+  case "$MODE" in
+    backlight)
+      local dev="${EXTRA:-$(default_backlight)}"
+      [[ -z "$dev" ]] && { echo "?"; return 1; }
+      brightnessctl -d "$dev" -m | cut -d',' -f4 | tr -d '%'
+      ;;
+    ddc)
+      if [[ -f "$CACHE_DIR/$out" ]]; then
+        cat "$CACHE_DIR/$out"
+        return
+      fi
+      local bus="${EXTRA:-$(detect_ddc_bus "$out")}"
+      [[ -z "$bus" ]] && { echo "?"; return 1; }
+      local pct
+      pct=$(ddcutil --bus "$bus" --brief getvcp 10 2>/dev/null \
+            | awk '/^VCP 10/ { printf "%d", ($4*100)/$5 }')
+      [[ -z "$pct" ]] && pct=50
+      echo "$pct" | tee "$CACHE_DIR/$out"
+      ;;
+    hdr)
+      hyprctl monitors -j | python3 -c "
+import json, sys
+target = '$out'
+for m in json.load(sys.stdin):
+    if m['name'] == target:
+        print(int(round(m.get('sdrBrightness', 1.0) * 100)))
+        break
+"
+      ;;
+    gamma)
+      cat "$CACHE_DIR/$out" 2>/dev/null || echo 100
+      ;;
+    info)
+      echo "—"
+      ;;
+    *)
+      echo "?"; return 1
+      ;;
+  esac
+}
+
+apply() {
+  local out=$1 pct
+  pct=$(clamp "$2")
+  lookup_monitor "$out" || return 1
+
+  case "$MODE" in
+    backlight)
+      local dev="${EXTRA:-$(default_backlight)}"
+      [[ -z "$dev" ]] && return 1
+      brightnessctl -d "$dev" set "${pct}%" >/dev/null
+      ;;
+    ddc)
+      local bus="${EXTRA:-$(detect_ddc_bus "$out")}"
+      [[ -z "$bus" ]] && return 1
+      ddcutil --bus "$bus" --noverify setvcp 10 "$pct" >/dev/null 2>&1 || return 1
+      echo "$pct" > "$CACHE_DIR/$out"
+      ;;
+    hdr)
+      # Rebuild the monitor= keyword with the current geometry + cm hdr + new sdrbrightness.
+      local params mode_str pos scale transform cm
+      params=$(hyprctl_params_for "$out")
+      [[ -z "$params" ]] && return 1
+      { read -r mode_str; read -r pos; read -r scale; read -r transform; read -r cm; } <<< "$params"
+      # Only force cm to hdr if it's already an HDR-family preset — never auto-enable.
+      case "$cm" in
+        hdr|hdredid) : ;;
+        *) return 1 ;;
+      esac
+      local val
+      val=$(awk -v p="$pct" 'BEGIN { printf "%.3f", p/100 }')
+      hyprctl keyword monitor \
+        "$out, $mode_str, $pos, $scale, transform, $transform, cm, $cm, sdrbrightness, $val" \
+        >/dev/null 2>&1 || return 1
+      ;;
+    gamma)
+      command -v busctl >/dev/null || return 1
+      # UpdateBrightnessOutput applies a delta, so compute it from the cached value.
+      local cur="${EXTRA:-}"  # unused
+      cur=$(cat "$CACHE_DIR/$out" 2>/dev/null || echo 100)
+      [[ "$cur" =~ ^[0-9]+$ ]] || cur=100
+      local delta
+      delta=$(awk -v c="$cur" -v n="$pct" 'BEGIN { printf "%.3f", (n - c)/100 }')
+      busctl --user call rs.wl-gammarelay / rs.wl.gammarelay \
+        UpdateBrightnessOutput sd "$out" "$delta" >/dev/null 2>&1 || return 1
+      echo "$pct" > "$CACHE_DIR/$out"
+      ;;
+    info)
+      return 1
+      ;;
+  esac
+
+  pkill -RTMIN+11 waybar 2>/dev/null || true
+}
+
+case "${1:-}" in
+  get)  current "${2:-}" ;;
+  set)  apply "${2:-}" "${3:-50}" ;;
+  up)   apply "${2:-}" "$(( $(current "${2:-}") + ${3:-5} ))" ;;
+  down) apply "${2:-}" "$(( $(current "${2:-}") - ${3:-5} ))" ;;
+  *)
+    cat >&2 <<EOF
+brightness-monitor (hypr-brightness-tui)
+
+Usage:
+  brightness-monitor get  <output>
+  brightness-monitor set  <output> <0-100>
+  brightness-monitor up   <output> [step]
+  brightness-monitor down <output> [step]
+
+Modes: backlight | ddc | hdr | gamma | info
+Config: $CONFIG_FILE
+EOF
+    exit 1
+    ;;
+esac

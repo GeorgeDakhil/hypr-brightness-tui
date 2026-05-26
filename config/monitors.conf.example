@@ -1,0 +1,33 @@
+# hypr-brightness-tui — lista de monitores a controlar.
+#
+# Formato:   OUTPUT|LABEL|MODE[|EXTRA]
+#
+#   OUTPUT   nombre tal como aparece en `hyprctl monitors` (eDP-1, HDMI-A-1, DP-1, ...)
+#   LABEL    texto que se muestra en el TUI
+#   MODE     uno de:
+#              backlight   → brightnessctl sobre /sys/class/backlight (laptops)
+#              ddc         → ddcutil sobre i2c (monitores externos con DDC/CI)
+#              hdr         → hyprctl sdrbrightness (requiere cm=hdr o cm=hdredid
+#                            en monitors.lua; sólo se aplica si ya está activo)
+#              gamma       → wl-gammarelay-rs vía D-Bus (CTM por output, SDR)
+#              info        → solo se muestra, sin control por software
+#
+#   EXTRA    depende del modo:
+#              backlight   → nombre del device (ej. amdgpu_bl1, intel_backlight).
+#                            Opcional: si se omite, se usa el primero detectado.
+#              ddc         → bus i2c (ej. 4). Opcional: si se omite, se busca
+#                            automáticamente con `ddcutil detect`.
+#              hdr | gamma | info → ignorado.
+#
+# install.sh genera este archivo siguiendo esta jerarquía de fallback:
+#
+#     backlight  →  ddc  →  hdr (si cm activo)  →  gamma  →  info
+#
+# Edítalo libremente para cambiar etiquetas, orden, o forzar un modo distinto.
+
+# --- Ejemplo de un setup con los 4 modos controlables + 1 info ---
+# eDP-1|Laptop|backlight|amdgpu_bl1
+# HDMI-A-1|MSI MAG 27CQ6F|ddc|4
+# DP-1|Apple Studio Display|hdr
+# DP-2|Samsung Smart Monitor|gamma
+# DP-3|TV antigua|info
